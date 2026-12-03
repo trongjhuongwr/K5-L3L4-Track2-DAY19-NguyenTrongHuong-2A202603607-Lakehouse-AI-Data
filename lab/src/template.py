@@ -145,12 +145,43 @@ def run_direct_vs_catalog_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
         - catalog_count_after_write: int
         - catalog_snapshot_advanced: bool
     """
-    _ = warehouse_dir
+    base_dir = _resolve_warehouse_dir(warehouse_dir)
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
+
+    v1_rows = _load_corpus("logix_corpus_v1.json", with_hash=True)
+    snap_before, _ = table.append_rows(v1_rows)
+
+    direct_reader = DirectPathTableReader(table.metadata_path)
+    direct_rows = direct_reader.read_rows()
+    direct_write_blocked = False
+    try:
+        direct_reader.write_rows([{"chunk_id": "X", "text": "fail"}])
+    except PermissionError:
+        direct_write_blocked = True
+
+    cat_table = catalog.load_table("logix.policy_chunks")
+    extra_text = "Bo sung quy trinh kiem tra tem niem phong truoc khi xuat buu cuc."
+    extra_chunk = {
+        "doc_id": "POL-EXTRA-05",
+        "doc_version": 1,
+        "team": "dispatch",
+        "depot_id": "HN-CG",
+        "region": "HN-NORTH",
+        "parser_version": "md-parser-1.0",
+        "chunker_version": "fixed-512-v1",
+        "chunk_id": "CHUNK-EXTRA-01",
+        "text": extra_text,
+        "chunk_hash": compute_chunk_hash(extra_text),
+    }
+    snap_after, _ = cat_table.append_rows([extra_chunk])
+    after_rows = cat_table.read_rows()
+
     return {
-        "direct_read_count": 0,
-        "direct_write_blocked": False,
-        "catalog_count_after_write": 0,
-        "catalog_snapshot_advanced": False,
+        "direct_read_count": len(direct_rows),
+        "direct_write_blocked": direct_write_blocked,
+        "catalog_count_after_write": len(after_rows),
+        "catalog_snapshot_advanced": snap_after > snap_before,
     }
 
 
