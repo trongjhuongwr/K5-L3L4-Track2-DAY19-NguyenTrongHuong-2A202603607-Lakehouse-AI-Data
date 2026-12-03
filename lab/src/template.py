@@ -29,6 +29,24 @@ from lakehouse_engine import (
 RAW_DATA_DIR = Path(__file__).resolve().parent.parent / "raw-data"
 
 
+def _resolve_warehouse_dir(warehouse_dir: Optional[Path]) -> Path:
+    """Return a concrete warehouse path, creating a temporary directory when omitted."""
+    if warehouse_dir is not None:
+        base_dir = Path(warehouse_dir)
+        base_dir.mkdir(parents=True, exist_ok=True)
+        return base_dir
+    return Path(tempfile.mkdtemp(prefix="lab19_"))
+
+
+def _load_corpus(filename: str, with_hash: bool = False) -> List[Dict[str, Any]]:
+    """Load chunk records from raw-data and optionally attach canonical SHA-256 chunk hashes."""
+    rows: List[Dict[str, Any]] = json.loads((RAW_DATA_DIR / filename).read_text(encoding="utf-8"))
+    if with_hash:
+        for row in rows:
+            row["chunk_hash"] = compute_chunk_hash(row["text"])
+    return rows
+
+
 # =============================================================================
 # MILESTONE 1 (Core · 25m — Primary Grading Proof): Time-Travel Proof & Run Manifest
 # =============================================================================
@@ -44,8 +62,15 @@ def build_run_manifest(
     """TODO 1: Construct the reproducibility contract JSON object pinning
     snapshot_id alongside model_id, dimension, prompt_version, and index_version.
     """
-    _ = (run_id, table_name, snapshot_id, model_id, dimension, prompt_version, index_version)
-    return {}
+    return {
+        "run_id": run_id,
+        "table": table_name,
+        "snapshot_id": int(snapshot_id),
+        "model_id": model_id,
+        "dimension": int(dimension),
+        "prompt_version": prompt_version,
+        "index_version": index_version,
+    }
 
 
 def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -72,16 +97,38 @@ def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any
         - historical_chunk_hashes: List[str]
         - read_did_not_rollback: bool
     """
-    _ = warehouse_dir
+    base_dir = _resolve_warehouse_dir(warehouse_dir)
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
+
+    v1_rows = _load_corpus("logix_corpus_v1.json", with_hash=True)
+    snap_v1, _ = table.append_rows(v1_rows)
+
+    manifest = build_run_manifest("run-20261202-1610-001", "logix.policy_chunks", snap_v1)
+    manifest_path = base_dir / "run_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    v2_rows = _load_corpus("logix_corpus_v2_update.json", with_hash=True)
+    snap_v2 = table.replace_rows_by_key(v2_rows, key_field="chunk_id")
+
+    loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    historical_rows = table.read_rows(snapshot_id=int(loaded_manifest["snapshot_id"]))
+    latest_rows = table.read_rows()
+    current_snap = table.current_snapshot_id
+
+    historical_cod_text = next(r["text"] for r in historical_rows if r.get("chunk_id") == "CHUNK-COD-01A")
+    latest_cod_text = next(r["text"] for r in latest_rows if r.get("chunk_id") == "CHUNK-COD-01A")
+    historical_chunk_hashes = [str(r["chunk_hash"]) for r in historical_rows]
+
     return {
-        "manifest_path": "",
-        "snap_v1": 0,
-        "snap_v2": 0,
-        "current_snapshot_after_time_travel": -1,
-        "historical_cod_text": "",
-        "latest_cod_text": "",
-        "historical_chunk_hashes": [],
-        "read_did_not_rollback": False,
+        "manifest_path": str(manifest_path),
+        "snap_v1": snap_v1,
+        "snap_v2": snap_v2,
+        "current_snapshot_after_time_travel": current_snap,
+        "historical_cod_text": historical_cod_text,
+        "latest_cod_text": latest_cod_text,
+        "historical_chunk_hashes": historical_chunk_hashes,
+        "read_did_not_rollback": current_snap == snap_v2,
     }
 
 
